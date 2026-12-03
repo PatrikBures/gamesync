@@ -68,7 +68,12 @@ func populatePushOpts(conf *config.Config, opts *pushOpts, args []string) error 
 }
 
 func runPushCmd(c *api.Client, conf *config.Config, opts *pushOpts) error {
-	s := syncer.New(conf, c, opts.profile)
+	p, err := conf.InitPackager()
+	if err != nil {
+		return fmt.Errorf("initializing packager: %w", err)
+	}
+
+	s := syncer.New(conf, c, opts.profile, p)
 
 	return s.Sync(opts.mode)
 }

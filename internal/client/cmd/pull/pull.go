@@ -68,7 +68,12 @@ func populatePullOpts(conf *config.Config, opts *pullOpts, args []string) error 
 }
 
 func runPullCmd(c *api.Client, conf *config.Config, opts *pullOpts) error {
-	s := syncer.New(conf, c, opts.profile)
+	p, err := conf.InitPackager()
+	if err != nil {
+		return fmt.Errorf("initializing packager: %w", err)
+	}
+
+	s := syncer.New(conf, c, opts.profile, p)
 
 	return s.Sync(opts.mode)
 }

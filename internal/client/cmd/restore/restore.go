@@ -72,7 +72,12 @@ func populateRestoreOpts(conf *config.Config, opts *restoreOpts, args []string) 
 }
 
 func runRestoreCmd(c *api.Client, opts restoreOpts, conf *config.Config) (err error) {
-	syncer := syncer.New(conf, c, opts.profile)
+	p, err := conf.InitPackager()
+	if err != nil {
+		return fmt.Errorf("initializing packager: %w", err)
+	}
+
+	syncer := syncer.New(conf, c, opts.profile, p)
 
 	files, err := util.FilesInDirRecursive(opts.profile.Dir)
 	if err != nil {
