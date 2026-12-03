@@ -2,6 +2,7 @@ package syncer
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -50,13 +51,17 @@ func (s *syncer) CreateSnapshot(files []api.File) (*api.Snapshot, error) {
 }
 
 func (s *syncer) uploadMissing(ctx context.Context, chunkHashes []string) (err error) {
-	var totalSize int64
+	chunkHashBytes := make([][]byte, 0, len(chunkHashes))
 	for _, ch := range chunkHashes {
-		stat, err := os.Stat(s.conf.ChunkHashPath(ch))
+		chb, err := hex.DecodeString(ch)
 		if err != nil {
-			return err
+			return fmt.Errorf("decoding hex: %w", err)
 		}
-		totalSize += stat.Size()
+		chunkHashBytes = append(chunkHashBytes, chb)
+	}
+	totalSize, err := s.p.SizeOfChunks(chunkHashBytes)
+	if err != nil {
+		return fmt.Errorf("getting size of %d chunks: %w", len(chunkHashBytes), err)
 	}
 
 	bar := progressbar.NewOptions64(totalSize,
@@ -72,16 +77,15 @@ func (s *syncer) uploadMissing(ctx context.Context, chunkHashes []string) (err e
 		bar.Exit()
 	}()
 
-	for i, ch := range chunkHashes {
-		path := s.conf.ChunkHashPath(ch)
-		f, err := os.Open(path)
+	for i, ch := range chunkHashBytes {
+		r, err := s.p.GetReader(ch)
 		if err != nil {
-			return err
+			return fmt.Errorf("getting reading for chunk: %w", err)
 		}
 
-		br := progressbar.NewReader(f, bar)
+		br := progressbar.NewReader(r, bar)
 		
-		result, err := s.client.PutChunk(ctx, api.PutChunkReq{Data: &br}, api.PutChunkParams{ChunkHash: ch})
+		result, err := s.client.PutChunk(ctx, api.PutChunkReq{Data: &br}, api.PutChunkParams{ChunkHash: hex.EncodeToString(ch)})
 		if err != nil {
 			return err
 		}
