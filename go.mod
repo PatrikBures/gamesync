@@ -21,7 +21,7 @@ require (
 	go.pabu.dev/bytesize v0.4.1
 	go.pabu.dev/fastcdc v0.3.0
 	go.pabu.dev/ini v0.1.2
-	go.pabu.dev/packer v0.1.0
+	go.pabu.dev/packer v0.1.3
 	golang.org/x/sync v0.23.0
 	lukechampine.com/blake3 v1.4.1
 )

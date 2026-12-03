@@ -8,10 +8,12 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
+	"time"
 
 	api "go.pabu.dev/gamesync/internal/ogen"
-	"go.pabu.dev/gamesync/internal/snapshoter"
 	"go.pabu.dev/packer"
+	"lukechampine.com/blake3"
 
 	"github.com/klauspost/compress/zstd"
 )
@@ -20,7 +22,9 @@ type puller struct {
 	client           *api.Client
 	decoder          *zstd.Decoder
 	p                *packer.Packager
-	buf              []byte
+	f                *os.File
+	bufGet           []byte
+	bufDecode        []byte
 	fileBytesWritten int64
 }
 
@@ -60,23 +64,35 @@ func (s *syncer) Restore(snapshotID int64, currentFilePaths map[string]struct{})
 		}
 
 		if len(f.ChunkHashes) == 0 {
-			if _, err := os.OpenFile(filePath, os.O_CREATE, 0664); err != nil {
+			if fi, err := os.OpenFile(filePath, os.O_CREATE, 0664); err != nil {
 				return fmt.Errorf("creating empty file: %w", err)
+			} else if err := fi.Close(); err != nil {
+				return fmt.Errorf("closing empty file: %w", err)
 			}
+			
 			fmt.Println("created emtpy file:", filePath)
 			continue
 		}
 
-		puller := puller{
-			client:   s.client,
-			p:        s.p,
-			buf:      make([]byte, 128<<10),
+		fi, err := os.OpenFile(filePath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0664)
+		if err != nil {
+			return fmt.Errorf("opening file: %w", err)
 		}
 
-		puller.decoder, err = zstd.NewReader(nil)
+		decoder, err := zstd.NewReader(nil)
 		if err != nil {
 			return fmt.Errorf("initializing zstd decoder: %w", err)
 		}
+
+		puller := puller{
+			client:    s.client,
+			p:         s.p,
+			f:         fi,
+			decoder:   decoder,
+			bufGet:    make([]byte, 128<<10),
+			bufDecode: make([]byte, 0, 128<<10), // decoder appends
+		}
+
 		for _, chunkHash := range f.ChunkHashes {
 			chunkHashHex, err := hex.DecodeString(chunkHash)
 			if err != nil {
@@ -94,45 +110,59 @@ func (s *syncer) Restore(snapshotID int64, currentFilePaths map[string]struct{})
 	return cleanUp(currentFilePaths)
 }
 
-func (p *puller) PullChunk(chunkHash []byte) (error) {
+func (p *puller) PullChunk(chunkHash []byte) error {
 
-	var chunk []byte
-	chunkExists := false
+	existsLocaly := false
 
-	if localChunk, err := p.p.Get(chunkHash, p.buf); !errors.Is(err, packer.ErrChunkNotFound) && err != nil {
-		return fmt.Errorf("getting chunk localy: %w", err)
-	} else if err == nil {
-		chunk = localChunk
-		chunkExists = true
-	}
+	chunk, err := p.p.Get(chunkHash, p.bufGet)
+	if errors.Is(err, packer.ErrChunkNotFound) {
 
-	if !chunkExists {
-		chunkReader, err := p.client.GetChunk(context.Background(), api.GetChunkParams{ChunkHash: hex.EncodeToString(chunkHash)})
+		remoteReader, err := p.client.GetChunk(context.Background(), api.GetChunkParams{ChunkHash: hex.EncodeToString(chunkHash)})
 		if err != nil {
 			return fmt.Errorf("failed getting chunk: %w", err)
 		}
-		fmt.Print("!")
-		readBytes, err := io.ReadFull(chunkReader, p.buf)
-		if err != nil {
-			return fmt.Errorf("reading chunk: %w", err)
+
+		var bytesRead int
+		for {
+			n, err := remoteReader.Read(p.bufGet[bytesRead-1:])
+			if errors.Is(err, io.EOF) {
+				break
+			} else if err != nil {
+				return fmt.Errorf("reading from remote reader: %w", err)
+			}
+			bytesRead += n
 		}
-		chunk = p.buf[:readBytes]
+		chunk = p.bufGet[:bytesRead]
+
+	} else if err == nil {
+		existsLocaly = true
 	} else {
-		fmt.Print("#")
+		return fmt.Errorf("getting local chunk: %w", err)
 	}
 
-
-	// need to verify that the hash matches the content
-	if err := p.decoder.Reset(chunkReader); err != nil {
-		return fmt.Errorf("reseting decoder: %w", err)
-	}
-
-	bytesWritten, err := p.decoder.WriteTo(chunkWriter)
+	chunkDecoded, err := p.decoder.DecodeAll(chunk, p.bufDecode)
 	if err != nil {
-		return fmt.Errorf("decoding chunk, wrote %d bytes: %w", bytesWritten, err)
+		return fmt.Errorf("decoding chunk: %w", err)
+	}
+	receivedHash := blake3.Sum256(chunkDecoded)
+
+	if !slices.Equal(chunkHash, receivedHash[:]) {
+		return fmt.Errorf("hash missmatch")
 	}
 
-	p.fileBytesWritten += bytesWritten
+	if !existsLocaly {
+		pctx, _ := context.WithDeadline(context.TODO(), time.Now().Add(time.Duration(time.Millisecond*50)))
+
+		p.p.Put(pctx, chunkHash, chunk)
+	}
+
+	for p.fileBytesWritten != int64(len(chunkDecoded)) {
+		n, err := p.f.WriteAt(chunkDecoded, p.fileBytesWritten)
+		if err != nil {
+			return fmt.Errorf("writing decoded chunk to file: %w", err)
+		}
+		p.fileBytesWritten += int64(n)
+	}
 
 	fmt.Println("Downloaded:", chunkHash)
 
