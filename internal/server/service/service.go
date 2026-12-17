@@ -2,8 +2,9 @@ package service
 
 import (
 	"context"
+
 	"go.pabu.dev/gamesync/internal/dbx"
-	"go.pabu.dev/gamesync/internal/server/storage"
+	"go.pabu.dev/packer"
 )
 
 const tokenLen = 33
@@ -20,17 +21,17 @@ const (
 
 type Service struct {
 	db      *dbx.DB
-	storage storage.Chunk
+	pkgr    *packer.Packager
 	o       ServiceOpts
 }
 type ServiceOpts struct {
 	DefaultRoleID int32
 }
 
-func NewService(db *dbx.DB, storage storage.Chunk, opts ServiceOpts) *Service {
+func NewService(db *dbx.DB, pkgr *packer.Packager, opts ServiceOpts) *Service {
 	return &Service{
 		db:      db,
-		storage: storage,
+		pkgr:    pkgr,
 		o:       opts,
 	}
 }

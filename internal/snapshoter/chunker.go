@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"go.pabu.dev/gamesync/internal/client/stater"
 	api "go.pabu.dev/gamesync/internal/ogen"
@@ -24,14 +25,14 @@ import (
 )
 
 var chunkFilePool = sync.Pool{
-	New: func() any {
-		return new(poolData)
-	},
+	New: func() any { return new(poolData)},
 }
 
 type poolData struct {
 	chunker *fastcdc.Chunker
 	encoder *zstd.Encoder
+	buf     []byte
+	created bool
 }
 
 // handles the generation of chunks
@@ -42,7 +43,7 @@ type chunkGen struct {
 	totalFileCount int64
 	totalFilesProcessed int64
 	Info chunkGenInfo
-	p *packer.Packager
+	pkgr *packer.Packager
 }
 
 type chunkGenInfo struct {
@@ -78,8 +79,8 @@ func (s *ChunkStream) Err() error {
 // used to generate chunks
 //
 // remember to exit chunkGen and to not reuse the struct after exit
-func NewChunkGen(p *packer.Packager) *chunkGen {
-	return &chunkGen{p: p}
+func NewChunkGen(pkgr *packer.Packager) *chunkGen {
+	return &chunkGen{pkgr: pkgr}
 }
 
 // exits bar
@@ -127,15 +128,15 @@ func (cg *chunkGen) ProcessedFile() {
 //
 // During the loop check each FileResult error
 // and after the loop, check any errors with ChunkStream.Err()
-func (cg *chunkGen) ChunkFilesInDir(ctx context.Context, repoDir string) (*ChunkStream, error) {
+func (cg *chunkGen) ChunkFilesInDir(ctx context.Context, root string) (*ChunkStream, error) {
 
-	if info, err := os.Stat(repoDir); err != nil {
-		return nil, fmt.Errorf("cannot access repo dir: %w", err)
+	if info, err := os.Stat(root); err != nil {
+		return nil, fmt.Errorf("cannot access root dir: %w", err)
 	} else if !info.IsDir() {
-		return nil, fmt.Errorf("repository is not a dir: %s", repoDir)
+		return nil, fmt.Errorf("root is not a dir: %s", root)
 	}
 
-	if err := cg.initBar(repoDir); err != nil {
+	if err := cg.initBar(root); err != nil {
 		return nil, fmt.Errorf("initializing bar: %w", err)
 	}
 
@@ -149,14 +150,14 @@ func (cg *chunkGen) ChunkFilesInDir(ctx context.Context, repoDir string) (*Chunk
 	g := errgroup.Group{}
 	g.SetLimit(limit)
 
-	out := make(chan FileResults, limit<<1)
+	out := make(chan FileResults, limit*2)
 	stream := &ChunkStream{Ch: out}
 
 	go func() {
 		defer close(out)
 		defer func() { _ = cg.exit() }()
 
-		walkErr := filepath.WalkDir(repoDir, func(path string, d fs.DirEntry, err error) error {
+		walkErr := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 			if err != nil {
 				return err
 			}
@@ -169,7 +170,7 @@ func (cg *chunkGen) ChunkFilesInDir(ctx context.Context, repoDir string) (*Chunk
 			g.Go(func() error {
 				fileHash, hashes, fileState, chunkErr := cg.chunkFile(path)
 
-				relPath, relErr := filepath.Rel(repoDir, path)
+				relPath, relErr := filepath.Rel(root, path)
 
 				err := errors.Join(chunkErr, relErr)
 
@@ -202,8 +203,6 @@ func (cg *chunkGen) ChunkFilesInDir(ctx context.Context, repoDir string) (*Chunk
 	return stream, nil
 }
 
-// creates chunks from the file at path to chunkDir
-//
 // returns file hash and slice of the chunk hashes (including already existing) and the fileState.
 func (cg *chunkGen) chunkFile(path string) (string, []string, stater.FileState, error) {
 	f, err := os.Open(path)
@@ -217,17 +216,19 @@ func (cg *chunkGen) chunkFile(path string) (string, []string, stater.FileState, 
 	r := progressbar.NewReader(f, cg.bar)
 
 	pd := chunkFilePool.Get().(*poolData)
-	defer chunkFilePool.Put(pd)
-	if pd.encoder == nil {
+	if pd.created == false {
 		enc, err := zstd.NewWriter(nil)
 		if err != nil {
 			return "", nil, stater.FileState{}, fmt.Errorf("initializing zstd encoder: %w", err)
 		}
 		pd.encoder = enc
-	}
-	if pd.chunker == nil {
 		pd.chunker = fastcdc.New(nil)
+		pd.buf = make([]byte, 256<<10)
+		pd.created = true
 	}
+
+	defer chunkFilePool.Put(pd)
+
 	pd.chunker.Reset(&r)
 
 	fileHash := blake3.New(32, nil)
@@ -242,29 +243,23 @@ func (cg *chunkGen) chunkFile(path string) (string, []string, stater.FileState, 
 			return "", nil,stater.FileState{}, err
 		}
 
-		hashBytes, hashHex, chunkFile, err := cg.createChunk(chunk)
-		if err != nil && !errors.Is(err, os.ErrExist) {
-			return "", nil, stater.FileState{}, err
-		}
+		hashBytes := blake3.Sum256(chunk)
+		hashHex := hex.EncodeToString(hashBytes[:])
 
-		if _, err = fileHash.Write(hashBytes); err != nil {
-			return "", nil, stater.FileState{}, fmt.Errorf("hashing chunk to form file hash: %w", errors.Join(err, chunkFile.Close()))
+		if _, err = fileHash.Write(hashBytes[:]); err != nil {
+			return "", nil, stater.FileState{}, fmt.Errorf("hashing chunk to form file hash: %w", err)
 		}
 		chunkHashes = append(chunkHashes, hashHex)
 
-		// this means the chunk already exists
-		if chunkFile == nil {
-			cg.Info.chunkSkipped.Add(1)
-			continue
+		// compresses chunk before putting it into pkgr
+		encodedChunk := pd.encoder.EncodeAll(chunk, pd.buf)
+
+		ctx, cancel := context.WithDeadline(context.TODO(), time.Now().Add(time.Duration(time.Millisecond*20)))
+		defer cancel()
+		if err := cg.pkgr.Put(ctx, hashBytes[:], encodedChunk); err != nil {
+			return "", nil, stater.FileState{}, fmt.Errorf("putting chunk: %w", err)
 		}
 
-		pd.encoder.Reset(chunkFile)
-		werr := cg.writeChunk(chunk, pd.encoder)
-		cerr := chunkFile.Close()
-		err = errors.Join(werr, cerr)
-		if err != nil {
-			return "", nil, stater.FileState{}, fmt.Errorf("creating chunk for file %s, chunk nr %d, hash %s: %w", path, chunkCount+1, hashHex, err)
-		}
 		cg.Info.chunkCreated.Add(1)
 	}
 
@@ -280,31 +275,7 @@ func (cg *chunkGen) chunkFile(path string) (string, []string, stater.FileState, 
 	return hex.EncodeToString(fileHash.Sum(nil)), chunkHashes, fileState, nil
 }
 
-// hashes chunk, creates the relative dirs, and opens the file (does not put any data in)
-func (cg *chunkGen) createChunk(chunk []byte) ([]byte, string, *os.File, error) {
-	hashBytes := blake3.Sum256(chunk)
-	hashSlice := hashBytes[:]
-	hashHex := hex.EncodeToString(hashSlice)
 
-	chunkFile, _, err := CreateChunkFile(cg.chunkDir, hashHex)
-
-	return hashSlice, hashHex, chunkFile, err
-}
-
-
-// writes bytes to encoder and closes it
-func (cg *chunkGen) writeChunk(bytes []byte, encoder *zstd.Encoder) error {
-	_, writeErr := encoder.Write(bytes)
-	closeErr := encoder.Close()
-	if writeErr != nil {
-		writeErr = fmt.Errorf("writing chunk: %w", writeErr)
-	}
-	if closeErr != nil {
-		closeErr = fmt.Errorf("closing chunk: %w", closeErr)
-	}
-
-	return errors.Join(writeErr, closeErr)
-}
 
 func PrintFileResultsErrors(result []FileResults) {
 	for _, r := range result {

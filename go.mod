@@ -10,7 +10,6 @@ require (
 	github.com/klauspost/compress v1.19.1
 	github.com/ogen-go/ogen v1.23.0
 	github.com/prometheus/client_golang v1.24.1
-	github.com/robfig/cron/v3 v3.0.1
 	github.com/schollz/progressbar/v3 v3.19.1
 	github.com/spf13/cobra v1.10.2
 	go.opentelemetry.io/otel v1.47.0
@@ -21,7 +20,7 @@ require (
 	go.pabu.dev/bytesize v0.4.1
 	go.pabu.dev/fastcdc v0.3.0
 	go.pabu.dev/ini v0.1.2
-	go.pabu.dev/packer v0.1.4
+	go.pabu.dev/packer v0.1.6
 	golang.org/x/sync v0.23.0
 	lukechampine.com/blake3 v1.4.1
 )

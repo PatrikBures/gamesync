@@ -1,6 +1,7 @@
 package pull
 
 import (
+	"errors"
 	"fmt"
 
 	"go.pabu.dev/gamesync/internal/client"
@@ -67,13 +68,16 @@ func populatePullOpts(conf *config.Config, opts *pullOpts, args []string) error 
 	return nil
 }
 
-func runPullCmd(c *api.Client, conf *config.Config, opts *pullOpts) error {
-	p, err := conf.InitPackager()
+func runPullCmd(c *api.Client, conf *config.Config, opts *pullOpts) (err error) {
+	pkgr, err := conf.InitPackager()
 	if err != nil {
 		return fmt.Errorf("initializing packager: %w", err)
 	}
+	defer func() {
+		err = errors.Join(err, pkgr.Close())
+	}()
 
-	s := syncer.New(conf, c, opts.profile, p)
+	s := syncer.New(conf, c, opts.profile, pkgr)
 
 	return s.Sync(opts.mode)
 }

@@ -5,7 +5,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"os"
 
 	"github.com/schollz/progressbar/v3"
 	api "go.pabu.dev/gamesync/internal/ogen"

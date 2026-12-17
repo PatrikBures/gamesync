@@ -2,6 +2,7 @@ package chunk
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"go.pabu.dev/gamesync/internal/client/config"
@@ -60,11 +61,19 @@ func populateOpts(conf *config.Config, opts *Opts, args []string) error {
 	return nil
 }
 
-func runCmd(conf *config.Config, opts *Opts) error {
+func runCmd(conf *config.Config, opts *Opts) (err error) {
 
 	fmt.Println("chunking dir:", opts.dir)
 
-	chunkGen := snapshoter.NewChunkGen(conf.Global.ChunkDir)
+	pkgr, err := conf.InitPackager()
+	if err != nil {
+		return  fmt.Errorf("initializing packager: %w", err)
+	}
+	defer func() {
+		err = errors.Join(err, pkgr.Close())
+	}()
+
+	chunkGen := snapshoter.NewChunkGen(pkgr)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 

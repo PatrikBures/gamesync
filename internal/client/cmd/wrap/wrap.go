@@ -89,13 +89,16 @@ func populateWrapOpts(conf *config.Config, opts *wrapOpts, args []string, cmdArg
 
 }
 
-func runWrapCmd(c *api.Client, conf *config.Config, opts *wrapOpts) error {
-	p, err := conf.InitPackager()
+func runWrapCmd(c *api.Client, conf *config.Config, opts *wrapOpts) (err error) {
+	pkgr, err := conf.InitPackager()
 	if err != nil {
 		return err
 	}
+	defer func() {
+		err = errors.Join(err, pkgr.Close())
+	}()
 
-	s := syncer.New(conf, c, opts.profile, p)
+	s := syncer.New(conf, c, opts.profile, pkgr)
 
 	if !opts.noPull {
 		if err := s.Sync(syncer.ModePull); err != nil {

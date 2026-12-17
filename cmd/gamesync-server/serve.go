@@ -20,14 +20,14 @@ import (
 	prometheusExporter "go.opentelemetry.io/otel/exporters/prometheus"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 
-	"github.com/robfig/cron/v3"
 	api "go.pabu.dev/gamesync/internal/ogen"
 	config "go.pabu.dev/gamesync/internal/server/config"
-	"go.pabu.dev/gamesync/internal/server/garbage"
 	initServer "go.pabu.dev/gamesync/internal/server/initialize"
 	middlewares "go.pabu.dev/gamesync/internal/server/middleware"
 	"go.pabu.dev/gamesync/internal/server/service"
-	"go.pabu.dev/gamesync/internal/server/storage"
+	"go.pabu.dev/packer"
+	boltMeta "go.pabu.dev/packer/metadata/bolt"
+	localData "go.pabu.dev/packer/data/local"
 
 	"go.pabu.dev/bytesize"
 )
@@ -38,8 +38,7 @@ type opts struct {
 	disabledRoles    string
 	defaultRoleID    int
 	requestLogs      bool
-	chunkBaseDir     string
-	chunkTmpDir      string
+	packDir          string
 	maxChunkSize     string
 	quietLogRequests string
 	gcEnabled        bool
@@ -59,7 +58,7 @@ func serve() error {
 	config.AddStringVar(&c.dbPrimaryUrl, "db-primary-url", "", "Url to primary postgres db, if you only have no replicas use this")
 	config.AddStringVar(&c.dbReplicaUrls, "db-replica-urls", "", "Urls to replica postgres dbs, seperated by '|")
 	config.AddStringVar(&c.disabledRoles, "disabled-roles", "", "Default roles to disable, seperated by '|'")
-	config.AddStringVar(&c.chunkBaseDir, "chunk-dir", "/var/lib/gamesync/chunks", "Location where chunks are stored")
+	config.AddStringVar(&c.packDir, "pack-dir", "/var/lib/gamesync/packs", "Location where packs are stored")
 	config.AddIntVar(&c.defaultRoleID, "default-role-id", 50, "Default role id for newly created users. Role needs to exist for creation of new users to work")
 	config.AddStringVar(&c.maxChunkSize, "max-chunk-size", "256Ki", "Max chunk size")
 
@@ -79,7 +78,7 @@ func serve() error {
 	}
 
 	for _, d := range []string{
-		c.chunkBaseDir,
+		c.packDir,
 	} {
 		if err := os.MkdirAll(d, 0775); err != nil {
 			return err
@@ -102,13 +101,17 @@ func serve() error {
 		return fmt.Errorf("parsing max chunks size: %w", err)
 	}
 	slog.Info("max chunk size", "size", c.maxChunkSize, "bytes", maxChunkBytes)
-	localStorage, err := storage.NewLocal(c.chunkBaseDir, int32(maxChunkBytes))
-	if err != nil {
-		return fmt.Errorf("starting new local storage: %w", err)
+
+	ms := boltMeta.New(filepath.Join(c.packDir, "metadata.db"))
+	ds := localData.New(c.packDir)
+
+	pkgr := packer.New(ms, ds)
+	if err := pkgr.Init(); err != nil {
+		return fmt.Errorf("initializing packager: %w", err)
 	}
 
 	s := service.NewService(
-		db, localStorage,
+		db, pkgr,
 		service.ServiceOpts{
 			DefaultRoleID: int32(c.defaultRoleID),
 		},
@@ -163,34 +166,6 @@ func serve() error {
 		return fmt.Errorf("creating server: %v", err)
 	}
 
-	var cr *cron.Cron
-	if c.gcEnabled {
-		garbageCollector := garbage.New(db, localStorage, garbage.Opts{
-			// these should be configurable
-			DeleteFiles: time.Second*2,
-			MarkChunks: time.Second*2,
-			DeleteMarkedChunks: time.Second*5,
-		})
-		cr = cron.New()
-
-		if _, err := cr.AddFunc(c.gcCron, func() {
-			jobCtx, cancelJob := context.WithTimeout(appCtx, 15*time.Minute)
-			defer cancelJob()
-
-			slog.Info("Started GC job")
-			if err := garbageCollector.CleanOrphanedChunks(jobCtx); err != nil {
-				if jobCtx.Err() == context.Canceled {
-					slog.Error("GC job canceled due to application shutdown")
-				}
-				slog.Error("GC job error", "error", err)
-			}
-			slog.Info("Completed GC job")
-		}); err != nil {
-			return fmt.Errorf("adding cron job: %w", err)
-		}
-		cr.Start()
-		slog.Info("GC cron scheduler started", "schedule", c.gcCron)
-	}
 
 	httpSrv := &http.Server{
 		Addr:         ":8080",
@@ -234,12 +209,6 @@ func serve() error {
 				slog.Error("meter provider forced shutdown", "error", err)
 			}
 		}
-
-		if cr != nil {
-			slog.Info("stopping cron scheduler...")
-			cronCtx := cr.Stop()
-			<-cronCtx.Done()
-		}
 	}()
 
 	select {
@@ -256,11 +225,9 @@ func validateOpts(c *opts) error {
 	if c.dbPrimaryUrl == "" {
 		return fmt.Errorf("primary url needs to be set")
 	}
-	if c.chunkBaseDir == "" {
+	if c.packDir == "" {
 		return fmt.Errorf("chunk dir needs to be set")
 	}
-
-	c.chunkTmpDir = filepath.Join(c.chunkBaseDir, ".tmp")
 
 	return nil
 }

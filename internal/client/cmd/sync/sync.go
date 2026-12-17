@@ -1,6 +1,7 @@
 package sync
 
 import (
+	"errors"
 	"fmt"
 
 	"go.pabu.dev/gamesync/internal/client"
@@ -58,12 +59,15 @@ func populateSyncOpts(conf *config.Config, opts *syncOpts, args []string) error 
 }
 
 func runSyncCmd(c *api.Client, conf *config.Config, opts *syncOpts) error {
-	p, err := conf.InitPackager()
+	pkgr, err := conf.InitPackager()
 	if err != nil {
 		return err
 	}
+	defer func() {
+		err = errors.Join(err, pkgr.Close())
+	}()
 
-	s := syncer.New(conf, c, opts.profile, p)
+	s := syncer.New(conf, c, opts.profile, pkgr)
 
 	if err := s.Sync(syncer.ModeAuto); err != nil {
 		return util.ErrHandler(err)
